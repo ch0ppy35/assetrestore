@@ -1,55 +1,56 @@
 # AssetRestore
 
-Small Go utility for restoring S3 objects archived in Glacier and moving them to the `GLACIER_IR` storage class.
+Small Go utility for a two-step S3 lifecycle change:
 
-## What it does
+1. restore archived Glacier objects in a bucket
+2. after AWS finishes the restore, migrate them to `GLACIER_IR`
 
-- scans a target S3 bucket for archived objects
-- submits restore requests for `GLACIER` / `DEEP_ARCHIVE` objects
-- waits for the restore to finish
-- copies each restored object back into the same bucket with `GLACIER_IR`
+## Why this is split into two phases
 
-This is useful when you want a lower-cost archive tier for old objects without losing the quick retrieval behavior of Glacier Instant Retrieval.
+S3 Glacier restore requests are asynchronous. AWS can take several hours to fulfill them depending on object size, restore tier, and bucket load. A single command that waits in-process is not practical for an operator-driven workflow.
+
+This tool intentionally separates the work:
+
+- Phase 1: queue restore requests for all Glacier objects in the bucket
+- Phase 2: once the objects are restored, run a follow-up command to move them to `GLACIER_IR`
 
 ## Commands
 
-### Bucket-wide migration
-
-```bash
-cd /workspaces/assetrestore
-/usr/local/go/bin/go run ./cmd/migrate \
-  --bucket my-bucket \
-  --region us-east-1 \
-  --days 7 \
-  --tier Standard
-```
-
-### Single object restore
+### Phase 1: restore all Glacier objects in a bucket
 
 ```bash
 cd /workspaces/assetrestore
 /usr/local/go/bin/go run ./cmd/restore \
   --bucket my-bucket \
-  --key path/to/object.txt \
   --region us-east-1 \
   --days 7 \
   --tier Standard
 ```
+
+This scans the bucket, submits restore requests for archived objects, and exits immediately.
+
+### Phase 2: migrate restored objects to Glacier Instant Retrieval
+
+```bash
+cd /workspaces/assetrestore
+/usr/local/go/bin/go run ./cmd/migrate \
+  --bucket my-bucket \
+  --region us-east-1
+```
+
+This scans the bucket again and only copies objects that are already restored and still in a Glacier storage class to `GLACIER_IR`.
 
 ## Flags
 
 - `-bucket`: S3 bucket name
 - `-region`: AWS region; optional if already configured
 - `-profile`: AWS profile to use; optional
-- `-days`: Restore retention window in days
+- `-days`: restore retention window in days
 - `-tier`: restore tier (`Standard`, `Bulk`, or `Expedited`)
-- `-max-polls`: bucket-wide restore poll limit
-- `-poll-interval`: delay between restore checks
-- `-key`: object key for the single-file command
 
 ## AWS setup
 
-The tool uses the AWS SDK default config chain, so it will pick up credentials and config from any of the usual sources:
+The tool uses the AWS SDK default config chain, so it will pick up credentials and config from:
 
 - environment variables
 - shared AWS config/profile files
@@ -65,5 +66,6 @@ export AWS_REGION=us-east-1
 ## Notes
 
 - Restoring archived objects incurs S3 restore charges.
-- `GLACIER_IR` is a permanent storage-class change, so this is a migration step rather than a temporary copy.
-- The bucket-wide command will skip objects that are already not in an archived storage class.
+- `GLACIER_IR` is a permanent storage-class change.
+- Only objects that are actually restored are migrated in phase 2.
+- The script skips objects that are already not in Glacier storage classes.

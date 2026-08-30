@@ -25,3 +25,17 @@ func TestShouldRestoreObject(t *testing.T) {
 		t.Fatal("GLACIER_IR object should not be restored")
 	}
 }
+
+func TestShouldMigrateObject(t *testing.T) {
+	if !ShouldMigrateObject(Object{Key: "a.txt", StorageClass: "GLACIER"}, RestoreStatus{Restored: true}) {
+		t.Fatal("restored Glacier object should be eligible for migration")
+	}
+
+	if ShouldMigrateObject(Object{Key: "a.txt", StorageClass: "GLACIER"}, RestoreStatus{}) {
+		t.Fatal("not-yet-restored Glacier object should not be migrated")
+	}
+
+	if ShouldMigrateObject(Object{Key: "a.txt", StorageClass: "GLACIER_IR"}, RestoreStatus{Restored: true}) {
+		t.Fatal("GLACIER_IR object should not be migrated again")
+	}
+}

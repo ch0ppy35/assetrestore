@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -45,6 +44,13 @@ func IsGlacierStorageClass(storageClass string) bool {
 
 func ShouldRestoreObject(obj Object) bool {
 	return IsGlacierStorageClass(obj.StorageClass)
+}
+
+func ShouldMigrateObject(obj Object, status RestoreStatus) bool {
+	if IsGlacierStorageClass(obj.StorageClass) && status.Restored {
+		return true
+	}
+	return false
 }
 
 // NewClient creates an S3 client using the supplied AWS configuration.
@@ -237,17 +243,56 @@ func CopyToGlacierInstant(
 	return nil
 }
 
-// RunBucketRestore lists all Glacier-archived objects in a bucket, requests
-// restore for any object that is still archived, waits for the restore to finish,
-// and then copies each object to Glacier Instant Retrieval.
-func RunBucketRestore(
+// QueueBucketRestore lists Glacier-archived objects in a bucket and requests a
+// restore for each one. This is phase 1: restore the objects and wait for AWS to
+// finish the restore operation before moving to phase 2.
+func QueueBucketRestore(
 	ctx context.Context,
 	cfg aws.Config,
 	bucket string,
 	restoreDays int32,
 	restoreTier string,
-	maxPolls int,
-	pollInterval time.Duration,
+) (int, error) {
+	client := NewClient(cfg)
+	objects, err := ListObjects(ctx, client, bucket)
+	if err != nil {
+		return 0, fmt.Errorf("list bucket %q: %w", bucket, err)
+	}
+
+	queued := 0
+	for _, obj := range objects {
+		if !ShouldRestoreObject(obj) {
+			continue
+		}
+
+		status, err := GetRestoreStatus(ctx, client, bucket, obj.Key)
+		if err != nil {
+			return queued, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
+		}
+
+		if status.Restored || status.Ongoing {
+			continue
+		}
+
+		if err := RestoreObject(ctx, client, bucket, obj.Key, restoreDays, restoreTier); err != nil &&
+			!errors.Is(err, ErrRestoreAlreadyInProgress) &&
+			!errors.Is(err, ErrObjectAlreadyRestored) {
+			return queued, fmt.Errorf("restore %q: %w", obj.Key, err)
+		}
+
+		queued++
+	}
+
+	return queued, nil
+}
+
+// MigrateRestoredBucket copies all objects in a bucket that are in Glacier storage
+// class and already restored to Glacier Instant Retrieval. This is phase 2 and is
+// meant to run only after the restore requests have completed.
+func MigrateRestoredBucket(
+	ctx context.Context,
+	cfg aws.Config,
+	bucket string,
 ) (int, int, error) {
 	client := NewClient(cfg)
 	objects, err := ListObjects(ctx, client, bucket)
@@ -256,53 +301,27 @@ func RunBucketRestore(
 	}
 
 	processed := 0
-	restored := 0
-
+	migrated := 0
 	for _, obj := range objects {
 		if !ShouldRestoreObject(obj) {
 			continue
 		}
 
 		processed++
-
 		status, err := GetRestoreStatus(ctx, client, bucket, obj.Key)
 		if err != nil {
-			return processed, restored, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
+			return processed, migrated, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
 		}
 
-		if !status.Restored && !status.Ongoing {
-			err = RestoreObject(ctx, client, bucket, obj.Key, restoreDays, restoreTier)
-			if err != nil && !errors.Is(err, ErrRestoreAlreadyInProgress) && !errors.Is(err, ErrObjectAlreadyRestored) {
-				return processed, restored, fmt.Errorf("restore %q: %w", obj.Key, err)
-			}
-		}
-
-		for i := 0; i < maxPolls; i++ {
-			status, err = GetRestoreStatus(ctx, client, bucket, obj.Key)
-			if err != nil {
-				return processed, restored, fmt.Errorf("poll restore status for %q: %w", obj.Key, err)
-			}
-			if status.Restored {
-				break
-			}
-			if status.Ongoing {
-				select {
-				case <-ctx.Done():
-					return processed, restored, ctx.Err()
-				case <-time.After(pollInterval):
-					continue
-				}
-			}
-			if i == maxPolls-1 {
-				return processed, restored, fmt.Errorf("restore did not complete for %q within %d polls", obj.Key, maxPolls)
-			}
+		if !ShouldMigrateObject(obj, status) {
+			continue
 		}
 
 		if err := CopyToGlacierInstant(ctx, client, bucket, obj.Key); err != nil {
-			return processed, restored, fmt.Errorf("migrate %q to %s: %w", obj.Key, GlacierInstantRetrieval, err)
+			return processed, migrated, fmt.Errorf("migrate %q to %s: %w", obj.Key, GlacierInstantRetrieval, err)
 		}
-		restored++
+		migrated++
 	}
 
-	return processed, restored, nil
+	return processed, migrated, nil
 }
