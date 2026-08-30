@@ -9,6 +9,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -30,6 +31,26 @@ type RestoreStatus struct {
 	Restored       bool
 	Ongoing        bool
 	RestoreExpires string
+}
+
+func IsGlacierStorageClass(storageClass string) bool {
+	switch strings.ToUpper(strings.TrimSpace(storageClass)) {
+	case "GLACIER", "DEEP_ARCHIVE":
+		return true
+	default:
+		return false
+	}
+}
+
+func ShouldRestoreObject(obj Object) bool {
+	return IsGlacierStorageClass(obj.StorageClass)
+}
+
+func ShouldMigrateObject(obj Object, status RestoreStatus) bool {
+	if IsGlacierStorageClass(obj.StorageClass) && status.Restored {
+		return true
+	}
+	return false
 }
 
 // NewClient creates an S3 client using the supplied AWS configuration.
@@ -151,10 +172,10 @@ func RestoreObject(
 	input := &s3.RestoreObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-		RestoreRequest: &s3.RestoreObjectRequest{
+		RestoreRequest: &types.RestoreRequest{
 			Days: aws.Int32(days),
-			GlacierJobParameters: &s3.GlacierJobParameters{
-				Tier: tier,
+			GlacierJobParameters: &types.GlacierJobParameters{
+				Tier: types.Tier(tier),
 			},
 		},
 	}
@@ -220,4 +241,87 @@ func CopyToGlacierInstant(
 	}
 
 	return nil
+}
+
+// QueueBucketRestore lists Glacier-archived objects in a bucket and requests a
+// restore for each one. This is phase 1: restore the objects and wait for AWS to
+// finish the restore operation before moving to phase 2.
+func QueueBucketRestore(
+	ctx context.Context,
+	cfg aws.Config,
+	bucket string,
+	restoreDays int32,
+	restoreTier string,
+) (int, error) {
+	client := NewClient(cfg)
+	objects, err := ListObjects(ctx, client, bucket)
+	if err != nil {
+		return 0, fmt.Errorf("list bucket %q: %w", bucket, err)
+	}
+
+	queued := 0
+	for _, obj := range objects {
+		if !ShouldRestoreObject(obj) {
+			continue
+		}
+
+		status, err := GetRestoreStatus(ctx, client, bucket, obj.Key)
+		if err != nil {
+			return queued, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
+		}
+
+		if status.Restored || status.Ongoing {
+			continue
+		}
+
+		if err := RestoreObject(ctx, client, bucket, obj.Key, restoreDays, restoreTier); err != nil &&
+			!errors.Is(err, ErrRestoreAlreadyInProgress) &&
+			!errors.Is(err, ErrObjectAlreadyRestored) {
+			return queued, fmt.Errorf("restore %q: %w", obj.Key, err)
+		}
+
+		queued++
+	}
+
+	return queued, nil
+}
+
+// MigrateRestoredBucket copies all objects in a bucket that are in Glacier storage
+// class and already restored to Glacier Instant Retrieval. This is phase 2 and is
+// meant to run only after the restore requests have completed.
+func MigrateRestoredBucket(
+	ctx context.Context,
+	cfg aws.Config,
+	bucket string,
+) (int, int, error) {
+	client := NewClient(cfg)
+	objects, err := ListObjects(ctx, client, bucket)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list bucket %q: %w", bucket, err)
+	}
+
+	processed := 0
+	migrated := 0
+	for _, obj := range objects {
+		if !ShouldRestoreObject(obj) {
+			continue
+		}
+
+		processed++
+		status, err := GetRestoreStatus(ctx, client, bucket, obj.Key)
+		if err != nil {
+			return processed, migrated, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
+		}
+
+		if !ShouldMigrateObject(obj, status) {
+			continue
+		}
+
+		if err := CopyToGlacierInstant(ctx, client, bucket, obj.Key); err != nil {
+			return processed, migrated, fmt.Errorf("migrate %q to %s: %w", obj.Key, GlacierInstantRetrieval, err)
+		}
+		migrated++
+	}
+
+	return processed, migrated, nil
 }
