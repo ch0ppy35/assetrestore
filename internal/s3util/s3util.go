@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
 
@@ -30,6 +32,19 @@ type RestoreStatus struct {
 	Restored       bool
 	Ongoing        bool
 	RestoreExpires string
+}
+
+func IsGlacierStorageClass(storageClass string) bool {
+	switch strings.ToUpper(strings.TrimSpace(storageClass)) {
+	case "GLACIER", "DEEP_ARCHIVE":
+		return true
+	default:
+		return false
+	}
+}
+
+func ShouldRestoreObject(obj Object) bool {
+	return IsGlacierStorageClass(obj.StorageClass)
 }
 
 // NewClient creates an S3 client using the supplied AWS configuration.
@@ -151,10 +166,10 @@ func RestoreObject(
 	input := &s3.RestoreObjectInput{
 		Bucket: aws.String(bucket),
 		Key:    aws.String(key),
-		RestoreRequest: &s3.RestoreObjectRequest{
+		RestoreRequest: &types.RestoreRequest{
 			Days: aws.Int32(days),
-			GlacierJobParameters: &s3.GlacierJobParameters{
-				Tier: tier,
+			GlacierJobParameters: &types.GlacierJobParameters{
+				Tier: types.Tier(tier),
 			},
 		},
 	}
@@ -220,4 +235,74 @@ func CopyToGlacierInstant(
 	}
 
 	return nil
+}
+
+// RunBucketRestore lists all Glacier-archived objects in a bucket, requests
+// restore for any object that is still archived, waits for the restore to finish,
+// and then copies each object to Glacier Instant Retrieval.
+func RunBucketRestore(
+	ctx context.Context,
+	cfg aws.Config,
+	bucket string,
+	restoreDays int32,
+	restoreTier string,
+	maxPolls int,
+	pollInterval time.Duration,
+) (int, int, error) {
+	client := NewClient(cfg)
+	objects, err := ListObjects(ctx, client, bucket)
+	if err != nil {
+		return 0, 0, fmt.Errorf("list bucket %q: %w", bucket, err)
+	}
+
+	processed := 0
+	restored := 0
+
+	for _, obj := range objects {
+		if !ShouldRestoreObject(obj) {
+			continue
+		}
+
+		processed++
+
+		status, err := GetRestoreStatus(ctx, client, bucket, obj.Key)
+		if err != nil {
+			return processed, restored, fmt.Errorf("check restore status for %q: %w", obj.Key, err)
+		}
+
+		if !status.Restored && !status.Ongoing {
+			err = RestoreObject(ctx, client, bucket, obj.Key, restoreDays, restoreTier)
+			if err != nil && !errors.Is(err, ErrRestoreAlreadyInProgress) && !errors.Is(err, ErrObjectAlreadyRestored) {
+				return processed, restored, fmt.Errorf("restore %q: %w", obj.Key, err)
+			}
+		}
+
+		for i := 0; i < maxPolls; i++ {
+			status, err = GetRestoreStatus(ctx, client, bucket, obj.Key)
+			if err != nil {
+				return processed, restored, fmt.Errorf("poll restore status for %q: %w", obj.Key, err)
+			}
+			if status.Restored {
+				break
+			}
+			if status.Ongoing {
+				select {
+				case <-ctx.Done():
+					return processed, restored, ctx.Err()
+				case <-time.After(pollInterval):
+					continue
+				}
+			}
+			if i == maxPolls-1 {
+				return processed, restored, fmt.Errorf("restore did not complete for %q within %d polls", obj.Key, maxPolls)
+			}
+		}
+
+		if err := CopyToGlacierInstant(ctx, client, bucket, obj.Key); err != nil {
+			return processed, restored, fmt.Errorf("migrate %q to %s: %w", obj.Key, GlacierInstantRetrieval, err)
+		}
+		restored++
+	}
+
+	return processed, restored, nil
 }
